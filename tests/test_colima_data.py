@@ -12,7 +12,10 @@ class ColimaDataTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", RECORD=temp.name)
+        # A stub named "redis-server" must not double as the server PID file.
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.env = dict(os.environ, PATH=f"{self.bin_dir}:{os.environ['PATH']}", RECORD=temp.name)
         self.stub("id", 'echo "${TEST_UID:-10001}"')
         self.stub("mktemp", 'exec /usr/bin/mktemp -d "$RECORD/data.XXXXXXXX"')
         self.stub("cat", """
@@ -56,7 +59,7 @@ time.sleep(8)
         """)
 
     def stub(self, name, body):
-        path = self.root / name
+        path = self.bin_dir / name
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         path.chmod(0o755)
 
@@ -67,6 +70,13 @@ time.sleep(8)
         if record.exists():
             self.assertFalse(Path(record.read_text().strip()).exists())
         return result
+
+    def test_clients_wait_for_server_records(self):
+        for client in ("redis-cli", "psql"):
+            with self.subTest(client=client):
+                probe = subprocess.run([client], env=self.env, capture_output=True, timeout=3)
+                self.assertNotEqual(probe.returncode, 0)
+                self.assertEqual(probe.stdout, b"")
 
     def test_command_and_cleanup(self):
         result = self.invoke("sh", "-ec", """
