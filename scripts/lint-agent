@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export PYTHONDONTWRITEBYTECODE=1
+for entry in scripts/hatchra scripts/link-cli scripts/check-sandbox-* scripts/install-colima scripts/check-colima-* scripts/benchmark-runtime; do
+    test -x "$entry"
+    python3 -B "$entry" --help >/dev/null
+done
+test -x scripts/colima-image/with-data
+sh -n scripts/colima-image/with-data
+python3 -B -m unittest discover -s tests -q

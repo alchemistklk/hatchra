@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Verify offline execution, read-only input and a temporary loopback HTTP service."""
+import argparse
+import errno
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+CLI = [sys.executable, "-B", str(Path(__file__).resolve().with_name("hatchra"))]
+HOST = "127.0.0.1"
+IO = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+          env={k: os.environ[k] for k in ("HOME", "PATH", "CODEX_THREAD_ID") if k in os.environ})
+CHECK = """
+set -eu
+test ! -w /work/marker
+test ! -w /work
+if touch /work/unexpected 2>/dev/null; then exit 1; fi
+test ! -S /var/run/docker.sock
+test -z "$(awk 'NR>1 {print}' /proc/net/route)"
+if [ "$1" = data ]; then
+    psql -XAtqc 'create table probe(i int)'
+    test "$(redis-cli set probe 1)" = OK
+fi
+cat /work/marker
+"""
+SERVE = """
+set -eu
+if [ "$1" = data ]; then
+    test "$(psql -XAtqc "select to_regclass('public.probe') is null")" = t
+    test "$(redis-cli exists probe)" = 0
+fi
+exec node -e '
+const marker = require("fs").readFileSync("/work/marker");
+require("http").createServer((req, res) => res.end(marker)).listen(8080, "127.0.0.1");
+'
+"""
+
+
+def lease(pid):
+    raw = subprocess.check_output([*CLI, "vm-status"], timeout=5, **IO)
+    for row in json.loads(raw)["active"]:
+        fields = row["lease"].split()
+        if f"pid={pid}" in fields:
+            return fields
+    return []
+
+
+def endpoint(child):
+    deadline = time.monotonic() + 40
+    while child.poll() is None and time.monotonic() < deadline:
+        for field in lease(child.pid):
+            if field.startswith("port=") and field.endswith(":8080"):
+                return int(field[5:-5])
+        time.sleep(0.15)
+    raise RuntimeError("service port not registered")
+
+
+def ready(child, port, marker):
+    deadline = time.monotonic() + 35
+    while child.poll() is None and time.monotonic() < deadline:
+        conn = http.client.HTTPConnection(HOST, port, timeout=1)
+        try:
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            if response.status == 200 and response.read(len(marker) + 1) == marker:
+                return
+            raise RuntimeError("unexpected HTTP response")
+        except (OSError, http.client.HTTPException):
+            time.sleep(0.15)
+        finally:
+            conn.close()
+    raise RuntimeError("HTTP service did not become ready")
+
+
+def released(pid, port):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        with socket.socket() as probe:
+            probe.settimeout(0.5)
+            if probe.connect_ex((HOST, port)) == errno.ECONNREFUSED and not lease(pid):
+                return
+        time.sleep(0.15)
+    raise RuntimeError("listener or lease still present")
+
+
+def check(root, report):
+    fixture = root / "input"
+    fixture.mkdir()
+    marker = secrets.token_hex(16).encode()
+    (fixture / "marker").write_bytes(marker)
+    mode = "data" if report["data"] else "plain"
+
+    def command(action, script):
+        opts = ["--data"] if report["data"] else []
+        if action == "serve":
+            opts += ["--port", "8080"]
+        return [*CLI, action, *opts, "--input", "input", "--timeout", "60",
+                "--", "sh", "-c", script, "sh", mode]
+
+    result = subprocess.check_output(command("exec", CHECK), cwd=root, timeout=110, **IO)
+    if result.strip() != marker or (fixture / "unexpected").exists():
+        raise RuntimeError("read-only fixture check failed")
+    report["exec"] = True
+    port = None
+    with subprocess.Popen(command("serve", SERVE), cwd=root, stdout=subprocess.DEVNULL, **IO) as child:
+        try:
+            port = endpoint(child)
+            report["port"] = port
+            ready(child, port, marker)
+            report["http"] = True
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+            if port is not None:
+                released(child.pid, port)
+                report["released"] = True
+        if child.returncode != 128 + signal.SIGTERM:
+            raise RuntimeError("unexpected service exit")
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", action="store_true", help="verify fresh PostgreSQL and Redis across VMs")
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, interrupted)
+    report = dict(ok=False, data=args.data)
+    try:
+        base = Path.home() / ".local/state/hatchra"
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=base) as folder:
+            check(Path(folder), report)
+        report["ok"] = True
+    except RuntimeError as exc:
+        report["error"] = str(exc)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, KeyboardInterrupt) as exc:
+        report["error"] = type(exc).__name__
+    print(json.dumps(report))
+    return int(not report["ok"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Install the hatchra command or remove its link to this checkout."""
+import argparse
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, default=Path.home() / ".local/bin",
+                        help="command directory (default: ~/.local/bin)")
+    parser.add_argument("--legacy", action="store_true",
+                        help="manage the sandbox-local compatibility name instead")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--replace-link", type=Path, metavar="OLD",
+                      help="replace only a link pointing to this existing absolute path")
+    mode.add_argument("--unlink", action="store_true", help="remove only this checkout's link")
+    args = parser.parse_args()
+    old = args.replace_link
+    if old and not old.is_absolute():
+        parser.error("OLD must be an absolute path")
+
+    target = Path(__file__).resolve().with_name("hatchra")
+    link = args.bin_dir.expanduser() / ("sandbox-local" if args.legacy else target.name)
+    if not args.unlink and not (target.is_file() and os.access(target, os.X_OK)):
+        parser.error(f"missing executable, check {target}")
+    if not link.is_symlink():
+        if link.exists():
+            parser.error(f"refusing to overwrite {link}, choose another --bin-dir")
+        if args.unlink:
+            print(f"Already absent: {link}")
+            return
+        if old:
+            parser.error(f"no link at {link}, omit --replace-link for a new installation")
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+    else:
+        original = link.lstat()
+        current = link.readlink()
+        current = Path(os.path.abspath(link.parent / current))
+        if not link.is_file() or not current.is_file() or not link.samefile(current):
+            parser.error(f"inspect dangling or invalid link {link} -> {current} manually")
+        if current == target:
+            if args.unlink:
+                link.unlink()
+                print(f"Removed {link}")
+                return
+        elif args.unlink or old != current:
+            parser.error(f"leaving {link} unchanged, verify its target before using "
+                         f"--replace-link {current}")
+        else:
+            with TemporaryDirectory(dir=link.parent) as staging:
+                replacement = Path(staging) / link.name
+                replacement.symlink_to(target)
+                if not os.path.samestat(original, link.lstat()):
+                    parser.error(f"{link} changed during installation, inspect it and retry")
+                replacement.replace(link)
+    print(f"{link} -> {target}\nEnsure {link.parent} is on PATH and run {link.name} --help")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except OSError as exc:
+        raise SystemExit(f"link-cli: {exc}") from exc

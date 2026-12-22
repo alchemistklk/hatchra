@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Compare two Hatchra CLIs in alternating pairs. HTTP timing ends at readiness."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import statistics
+import subprocess
+import time
+
+IO = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+          env={k: os.environ[k] for k in ("HOME", "PATH", "CODEX_THREAD_ID") if k in os.environ})
+NODE = (["exec", "--", "node", "-p", "6 * 7"], b"42")
+DATA = (["exec", "--data", "--", "sh", "-ec", 'psql -XAtqc "SELECT 1" && redis-cli ping'],
+        b"1\nPONG")
+CPU = (["exec", "--", "node", "-e",
+        "let s=0; for(let i=0;i<50000000;i++) s+=i; console.log(s)"], b"1249999975000000")
+SERVER = ('require("http").createServer((req,res)=>res.end(process.argv[1]))'
+          '.listen(8080,"127.0.0.1")')
+stopping = False
+
+
+def interrupt(signum, frame):
+    global stopping
+    stopping = True
+
+
+@contextmanager
+def launch(cli, args, stdout):
+    if stopping:
+        raise InterruptedError
+    with subprocess.Popen([cli, *args], stdout=stdout, start_new_session=True, **IO) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    raise
+
+
+def execute(cli, workload):
+    args, expected = workload
+    with launch(cli, args, subprocess.PIPE) as child:
+        deadline = time.monotonic() + 150
+        while not stopping and time.monotonic() < deadline:
+            try:
+                out, _ = child.communicate(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                continue
+            if child.returncode:
+                return f"exit_{child.returncode}"
+            return None if out.strip() == expected else "output_mismatch"
+        return "interrupted" if stopping else "timeout"
+
+
+def port_for(cli, pid):
+    status = subprocess.check_output([cli, "vm-status"], timeout=5, **IO)
+    for row in json.loads(status)["active"]:
+        fields = row["lease"].split()
+        if f"pid={pid}" in fields:
+            for field in fields:
+                if field.startswith("port=") and field.endswith(":8080"):
+                    return int(field[5:-5])
+    return None
+
+
+def serve(cli):
+    marker = secrets.token_hex(16)
+    args = ["serve", "--port", "8080", "--timeout", "90", "--", "node", "-e", SERVER, marker]
+    port = None
+    with launch(cli, args, subprocess.DEVNULL) as child:
+        deadline = time.monotonic() + 90
+        while not stopping and time.monotonic() < deadline:
+            if child.poll() is not None:
+                return None, f"early_exit_{child.returncode}"
+            port = port or port_for(cli, child.pid)
+            if port:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+                try:
+                    conn.request("GET", "/")
+                    response = conn.getresponse()
+                    if response.status == 200 and response.read(33) == marker.encode():
+                        return time.monotonic(), None
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    conn.close()
+            time.sleep(0.05)
+        return None, "interrupted" if stopping else "timeout"
+
+
+def measure(cli, case):
+    start = time.monotonic()
+    end = None
+    sample = {}
+    try:
+        if case == "http_ready":
+            end, error = serve(cli)
+        elif case == "batch":
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                errors = list(pool.map(lambda _: execute(cli, CPU), range(20)))
+            sample["jobs_ok"] = errors.count(None)
+            error = next(filter(None, errors), None)
+        else:
+            error = execute(cli, NODE if case == "node" else DATA)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        error = type(exc).__name__
+    sample["seconds"] = round((end or time.monotonic()) - start, 6)
+    if error:
+        sample["error"] = error
+    return sample
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--before", required=True, type=Path)
+    parser.add_argument("--after", required=True, type=Path)
+    parser.add_argument("--rounds", type=int, default=5, help="pairs per case (batch capped at 2)")
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("rounds must be positive")
+    for cli in (args.before, args.after):
+        if not cli.is_absolute() or not cli.is_file() or not os.access(cli, os.X_OK):
+            parser.error("both CLIs must be absolute paths to executable files")
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupt)
+    report = {}
+    ok = True
+    for case in ("node", "data", "http_ready", "batch"):
+        pair = {"before": [], "after": []}
+        report[case] = {}
+        for i in range(min(2, args.rounds) if case == "batch" else args.rounds):
+            for order, name in enumerate(reversed(pair) if i % 2 else pair, 1):
+                if stopping:
+                    break
+                sample = measure(getattr(args, name), case)
+                pair[name].append(dict(order=order, **sample))
+                ok &= "error" not in sample
+            if stopping:
+                break
+        for name, samples in pair.items():
+            times = [s["seconds"] for s in samples if "error" not in s]
+            report[case][name] = dict(samples=samples, successes=len(times),
+                                      median_seconds=statistics.median(times) if times else None)
+        if stopping:
+            break
+    print(json.dumps(dict(ok=ok and not stopping, interrupted=stopping, cases=report)))
+    return 130 if stopping else int(not ok)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

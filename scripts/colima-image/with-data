@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+[ "$#" -gt 0 ] || { echo "usage: with-data COMMAND [ARGS...]" >&2; exit 2; }
+[ "$(id -u)" = 10001 ] || { echo "with-data requires the hatchra container user" >&2; exit 1; }
+
+base=$(mktemp -d /tmp/hatchra-data.XXXXXXXX)
+pgpid=
+rdpid=
+cleanup() {
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [ -n "$pgpid" ]; then kill -INT "$pgpid" 2>/dev/null || :; fi
+    if [ -n "$rdpid" ]; then kill -TERM "$rdpid" 2>/dev/null || :; fi
+    for pid in $pgpid $rdpid; do wait "$pid" || :; done
+    rm -rf -- "$base"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+export HATCHRA_DATA_ROOT=$base
+export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGDATABASE=postgres
+PGPASSWORD=$(cat /proc/sys/kernel/random/uuid)
+REDISCLI_AUTH=$(cat /proc/sys/kernel/random/uuid)
+export PGPASSWORD REDISCLI_AUTH
+export DATABASE_URL="postgresql://postgres:$PGPASSWORD@$PGHOST:$PGPORT/postgres"
+export REDIS_URL="redis://default:$REDISCLI_AUTH@127.0.0.1:6379/0"
+
+printf '%s\n' "$PGPASSWORD" >"$base/pw"
+initdb -D "$base/postgres" -U postgres --pwfile="$base/pw" --auth=scram-sha-256 \
+    --locale=C -E UTF8 --no-sync >"$base/init.log" 2>&1 || { cat "$base/init.log" >&2; exit 1; }
+rm "$base/pw"
+postgres -D "$base/postgres" -h "$PGHOST" -p "$PGPORT" -k "$base" \
+    -B 16MB -N 30 -c jit=off >"$base/pg.log" 2>&1 &
+pgpid=$!
+printf 'requirepass %s\n' "$REDISCLI_AUTH" >"$base/redis.conf"
+redis-server "$base/redis.conf" --bind 127.0.0.1 --dir "$base" --save "" \
+    --appendonly no >"$base/rd.log" 2>&1 &
+rdpid=$!
+
+i=0
+until [ "$(psql -XAtwqc 'select 1' 2>/dev/null)" = 1 ] && [ "$(redis-cli ping 2>/dev/null)" = PONG ]; do
+    i=$((i+1))
+    if [ "$i" -gt 100 ] || ! kill -0 "$pgpid" || ! kill -0 "$rdpid"; then
+        cat "$base/pg.log" "$base/rd.log" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+"$@"

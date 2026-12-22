@@ -1,0 +1,9 @@
+Hatchra
+Copyright 2026 Hatchra contributors
+
+Earlier versions used Shuru (https://github.com/superhq-ai/shuru).
+Its Apache 2.0 license is preserved in third_party/shuru-LICENSE.
+This distribution does not bundle the Shuru runtime or its installer.
+
+The installer downloads third-party tools and base images separately.
+Those components remain subject to their own licenses.

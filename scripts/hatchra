@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Hatchra runs offline Linux containers and loopback services on a dedicated Colima engine."""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+from sandbox_vm_input import validate_input
+import sandbox_vm_slots as vm_queue
+from sandbox_vm_watch import supervise
+
+import colima_runtime as runtime
+import colima_profile as profile
+
+HOME = Path.home()
+VERSION = "0.4.0"
+LEGACY = runtime.ROOT / "compat"
+LEGACY_COMMANDS = {"list", "review", "deps", "plan", "run", "up", "stop", "status"}
+
+
+class Hold(Exception):
+    pass
+
+
+def require(ok, why):
+    if not ok:
+        raise Hold(why)
+
+
+def output(*cmd):
+    return subprocess.run(cmd, check=True, text=True, capture_output=True, timeout=25).stdout.strip()
+
+
+def owner():
+    thread = os.environ.get("CODEX_THREAD_ID", "")
+    require(not thread or re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", thread),
+            "invalid Codex owner")
+    return thread or "manual"
+
+
+def vm_status():
+    print(json.dumps(vm_queue.status(runtime.paths())))
+
+
+def service_ports(value, data):
+    require(re.fullmatch(r"(?:[1-9][0-9]{0,4}:)?[1-9][0-9]{0,4}", value),
+            "use GUEST or HOST:GUEST TCP ports")
+    host, _, guest = value.rpartition(":")
+    host, guest = int(host or 0), int(guest)
+    require((not host or 1024 <= host <= 65535) and guest <= 65535, "invalid service port")
+    require(not data or guest not in (5432, 6379), "private data ports cannot be published")
+    # Avoid a static port collision between independent agents. Hatchra must
+    # still acquire the actual listener and may fail if another client wins.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", host))
+            return probe.getsockname()[1], guest
+    except OSError as exc:
+        raise Hold("local TCP port unavailable") from exc
+
+
+def vm_run(command, source, timeout, data=False, port=None, once=False):
+    if command[:1] == ["--"]:
+        command = command[1:]
+    require(command and command[0] and not command[0].startswith("-"), "supply a guest command")
+    require(1 <= timeout <= 600, "guest timeout must be 1 to 600 seconds")
+    paths = runtime.paths()
+    with vm_queue.reserve(paths, owner()) as slot:
+        require(output("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level") == "1",
+                "host under memory pressure")
+        folder = str(validate_input(source, HOME, Path.cwd())) if source is not None else None
+        ports = service_ports(port, data) if port is not None else None
+        if ports:
+            host, guest = ports
+            vm_queue.record_port(paths, slot, host, guest)
+            print(f"Hatchra starting on 127.0.0.1:{host} -> guest {guest}", file=sys.stderr, flush=True)
+        args = dict(slot=Path(slot.name).name, command=command, timeout=timeout,
+                    folder=folder, ports=ports, once=once, data=data)
+        return supervise([json.dumps(args)], profile.clean_env(), HOME, slot.fileno(),
+                         timeout + 15, worker=runtime.__file__)
+
+
+def doctor(data=False):
+    checks = {"host": platform.system() == "Darwin" and platform.machine() == "arm64",
+              "colima": False, "image": False}
+    try:
+        profile.ensure(False)
+        checks["colima"] = True
+        image = runtime.image_id()
+        checks["image"] = subprocess.check_output(
+            profile.docker() + ["image", "inspect", "--format", "{{.Id}}", image],
+            env=profile.clean_env(), stderr=subprocess.DEVNULL, text=True, timeout=10).strip() == image
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        pass
+    tools = {tool: checks["image"] for tool in ("node", "python3", "go", "pnpm", "with-data")}
+    if data:
+        checks["data"] = tools["with-data"]
+    ok = all(checks.values())
+    print(json.dumps(dict(version=VERSION, ok=ok, checks=checks, tools=tools, data=tools["with-data"],
+                          limit=runtime.LIMIT, queue_limit=vm_queue.MAX_WAITING,
+                          isolation="container", compatibility=has_compatibility())))
+    return int(not ok)
+
+
+def has_compatibility():
+    return (LEGACY.is_symlink() and LEGACY.is_file() and os.access(LEGACY, os.X_OK)
+            and LEGACY.resolve() != Path(__file__).resolve())
+
+
+def compatibility(argv):
+    # Only explicitly requested legacy commands can launch this local adapter.
+    require(has_compatibility(), "no compatibility adapter installed")
+    os.execv(LEGACY, [str(LEGACY), *argv])
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="hatchra", description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command")
+    vm = commands.add_parser("exec", aliases=["vm"], allow_abbrev=False,
+                             help="run an offline command in a disposable Colima container")
+    serve = commands.add_parser("serve", allow_abbrev=False,
+                                help="run a foreground Colima service on one localhost TCP port")
+    serve.add_argument("--port", required=True, help="GUEST (automatic local port) or HOST:GUEST")
+    for sub in (vm, serve):
+        sub.add_argument("--require-vm", action="store_true", help="require a dedicated VM (unsupported)")
+        sub.add_argument("--data", action="store_true", help="fresh guest-only PostgreSQL and Redis")
+        sub.add_argument("--input", type=Path, help="expose a dedicated input directory at /work read-only")
+        sub.add_argument("--timeout", type=int, default=300 if sub is serve else 90,
+                         help="guest command seconds (1-600)")
+        sub.add_argument("check", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
+    commands.add_parser("vm-status", help="show occupied task slots")
+    engine = commands.add_parser("engine", help="manage the dedicated Colima engine")
+    engine.add_argument("action", choices=["init", "start", "status", "stop"])
+    persistent = commands.add_parser("services", help="manage the separate persistent Colima engine")
+    persistent.add_argument("action", choices=["start", "status", "stop", "socket"])
+    gc = commands.add_parser("gc", help="inspect or remove confirmed orphan containers")
+    gc.add_argument("--apply", action="store_true")
+    once = commands.add_parser("once", help="run a trusted local image without networking")
+    once.add_argument("image")
+    once.add_argument("check", nargs=argparse.REMAINDER)
+    parser.add_argument("--version", action="version", version=f"hatchra {VERSION}")
+    check = commands.add_parser("doctor", help="check host and runtime files without starting a VM")
+    check.add_argument("--data", action="store_true", help="require database support")
+    argv = sys.argv[1:]
+    if argv and argv[0] in LEGACY_COMMANDS:
+        return compatibility(argv)
+    if argv[:1] == ["--"]:
+        argv.insert(0, "exec")
+    args = parser.parse_args(argv)
+    cmd = args.command or "vm-status"
+    if cmd == "vm" or getattr(args, "require_vm", False):
+        parser.error("--require-vm needs a dedicated VM. Hatchra currently provides container isolation only")
+    if cmd == "services":
+        from colima_services import services
+        if args.action == "socket":
+            if not services("status")["running"]:
+                raise RuntimeError("use hatchra services start first")
+            print("unix://" + str(Path.home() / ".colima/services/docker.sock"))
+        else:
+            print(json.dumps(services(args.action)))
+        return 0
+    if cmd == "engine":
+        print(json.dumps(runtime.engine(args.action)))
+        return 0
+    if cmd == "gc":
+        env = profile.clean_env()
+        os.environ.clear()
+        os.environ.update(env)
+        print(json.dumps(runtime.collect(args.apply)))
+        return 0
+    if cmd == "once":
+        require(args.check, "supply a local image and command")
+        return vm_run([args.image, *args.check], None, 90, once=True)
+    if cmd == "doctor":
+        return doctor(args.data)
+    if cmd == "vm-status":
+        return vm_status()
+    if cmd == "serve":
+        return vm_run(args.check, args.input, args.timeout, args.data, port=args.port)
+    return vm_run(args.check, args.input, args.timeout, args.data)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, subprocess.SubprocessError, Hold, RuntimeError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, (Hold, RuntimeError, ValueError)) else type(exc).__name__
+        sys.exit(f"hatchra: {reason}. Check hatchra doctor and vm-status.")

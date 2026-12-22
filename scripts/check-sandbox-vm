@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Check concurrent guest isolation, timeout, cancellation and VM slot release."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+CLI = [sys.executable, "-B", str(Path(__file__).resolve().with_name("hatchra"))]
+IO = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+          env={key: os.environ[key] for key in ("HOME", "PATH", "CODEX_THREAD_ID") if key in os.environ})
+CHECK = """
+set -eu
+file=/tmp/check-sandbox-vm
+test ! -e "$file"
+printf '%s\\n' "$1" > "$file"
+sleep 1
+cat "$file"
+"""
+
+
+def status(report):
+    raw = subprocess.run([*CLI, "vm-status"], stdout=subprocess.PIPE, timeout=4, check=True, **IO)
+    data = json.loads(raw.stdout)
+    limit, active, queued = data["limit"], data["active"], data["queued"]
+    if (type(limit) is not int or limit < 1 or not isinstance(active, list)
+            or type(queued) is not int or queued < 0):
+        raise ValueError
+    counts = dict(active=len(active), queued=queued)
+    report.setdefault("limit", limit)
+    report["peak_active"] = max(report.get("peak_active", 0), len(active))
+    report["peak_queued"] = max(report.get("peak_queued", 0), queued)
+    if limit != report["limit"] or len(active) > limit:
+        raise RuntimeError("slot limit changed or exceeded")
+    return counts, active
+
+
+def idle(report):
+    deadline = time.monotonic() + 8
+    while True:
+        counts, _ = status(report)
+        report["after"] = counts
+        if not any(counts.values()):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("slots or queue still occupied")
+        time.sleep(0.2)
+
+
+def stop(children):
+    live = [p for p in children if p.poll() is None]
+    for p in live:
+        p.terminate()
+    deadline = time.monotonic() + 3
+    for p in live:
+        try:
+            p.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            p.kill()
+    for p in live:
+        p.wait(timeout=1)
+
+
+def launch(stack, children, script, marker, timeout=10):
+    output = stack.enter_context(tempfile.TemporaryFile())
+    child = subprocess.Popen([*CLI, "exec", "--timeout", str(timeout), "--", "sh",
+                              "-c", script, "sh", marker], stdout=output, **IO)
+    children.append(child)
+    return child, output
+
+
+def matches(output, marker):
+    output.seek(0)
+    return output.read(256).splitlines() == [marker.encode()]
+
+
+def load(report, stack, children):
+    deadline = time.monotonic() + 70
+    batch = []
+    for _ in range(report["jobs"]):
+        marker = secrets.token_hex(16)
+        batch.append((*launch(stack, children, CHECK, marker), marker))
+    while any(child.poll() is None for child, _, _ in batch):
+        status(report)
+        if time.monotonic() >= deadline:
+            raise RuntimeError("batch deadline exceeded")
+        time.sleep(0.15)
+    report["passed"] = sum(p.returncode == 0 and matches(out, mark) for p, out, mark in batch)
+    report["failed_exits"] = [p.returncode for p, _, _ in batch if p.returncode]
+    if report["passed"] != report["jobs"]:
+        raise RuntimeError("guest failure or marker mismatch")
+    if report["peak_active"] < min(report["jobs"], report["limit"]):
+        raise RuntimeError("expected concurrency not observed")
+    if report["jobs"] > report["limit"] and not report["peak_queued"]:
+        raise RuntimeError("queue not observed")
+
+
+def probes(report, stack, children):
+    marker = secrets.token_hex(16)
+    p, out = launch(stack, children, 'echo "$1"; sleep 15; echo late', marker, timeout=1)
+    report["timeout_exit"] = p.wait(timeout=12)
+    if p.returncode not in (124, 143) or not matches(out, marker):
+        raise RuntimeError("guest timeout unverified")
+    idle(report)
+    p, _ = launch(stack, children, "sleep 20", "cancel", timeout=25)
+    deadline = time.monotonic() + 10
+    while True:
+        _, active = status(report)
+        if any(f"pid={p.pid}" in row["lease"].split() for row in active):
+            break
+        if p.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("cancel target never acquired a slot")
+        time.sleep(0.1)
+    time.sleep(0.5)
+    p.terminate()
+    report["cancel_exit"] = p.wait(timeout=6)
+    if p.returncode not in (-signal.SIGTERM, 128 + signal.SIGTERM):
+        raise RuntimeError("cancellation unverified")
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", type=int, default=20, help="concurrent requests (1-40)")
+    args = parser.parse_args()
+    if not 1 <= args.jobs <= 40:
+        parser.error("--jobs must be between 1 and 40")
+    signal.signal(signal.SIGTERM, interrupted)
+    report = dict(ok=False, jobs=args.jobs)
+    start = time.monotonic()
+    try:
+        report["before"], _ = status(report)
+        if any(report["before"].values()):
+            raise RuntimeError("VM pool already in use")
+        with ExitStack() as stack:
+            children = []
+            stack.callback(idle, report)
+            stack.callback(stop, children)
+            load(report, stack, children)
+            idle(report)
+            probes(report, stack, children)
+        report["ok"] = True
+    except RuntimeError as exc:
+        report["error"] = str(exc)
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, KeyboardInterrupt) as exc:
+        report["error"] = type(exc).__name__
+    report["seconds"] = round(time.monotonic() - start, 2)
+    print(json.dumps(report))
+    return int(not report["ok"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

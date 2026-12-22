@@ -1,0 +1,78 @@
+{
+  "version": "hatchra 0.4.0",
+  "jobs_per_batch": 10,
+  "pairs": 5,
+  "engine_initially_running": false,
+  "warmup_s": 10.7104,
+  "before": {
+    "active": 0,
+    "queued": 0,
+    "orphans": 0,
+    "containers": 0,
+    "volumes": 0
+  },
+  "batches": [
+    {
+      "pair": 1,
+      "workers": 1,
+      "seconds": 8.4726
+    },
+    {
+      "pair": 1,
+      "workers": 5,
+      "seconds": 1.9817
+    },
+    {
+      "pair": 2,
+      "workers": 5,
+      "seconds": 1.9151
+    },
+    {
+      "pair": 2,
+      "workers": 1,
+      "seconds": 7.1978
+    },
+    {
+      "pair": 3,
+      "workers": 1,
+      "seconds": 6.3191
+    },
+    {
+      "pair": 3,
+      "workers": 5,
+      "seconds": 1.6785
+    },
+    {
+      "pair": 4,
+      "workers": 5,
+      "seconds": 1.6661
+    },
+    {
+      "pair": 4,
+      "workers": 1,
+      "seconds": 6.1946
+    },
+    {
+      "pair": 5,
+      "workers": 1,
+      "seconds": 7.057
+    },
+    {
+      "pair": 5,
+      "workers": 5,
+      "seconds": 1.9566
+    }
+  ],
+  "completed": 100,
+  "serial_median_s": 7.057,
+  "parallel_median_s": 1.9151,
+  "speedup": 3.685,
+  "time_saved_pct": 72.86,
+  "after": {
+    "active": 0,
+    "queued": 0,
+    "orphans": 0,
+    "containers": 0,
+    "volumes": 0
+  }
+}

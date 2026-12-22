@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Check offline exec, read-only gc and recovery after killing the Hatchra CLI."""
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+CLI = [sys.executable, "-B", str(Path(__file__).resolve().with_name("hatchra"))]
+HOME = Path.home()
+DOCKER = ["docker", "--config", str(HOME / ".local/share/hatchra/docker"),
+          "--host", f"unix://{HOME}/.colima/hatchra/docker.sock"]
+ENV = {k: os.environ[k] for k in ("HOME", "PATH", "CODEX_THREAD_ID") if k in os.environ}
+IO = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+CHECK = """
+set -eu
+test -z "${HATCHRA_TEST_SECRET+x}"
+test -z "${AWS_SECRET_ACCESS_KEY+x}"
+test "$(id -u)" != 0
+test "$(ls /sys/class/net)" = lo
+grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+grep -Eq '^[^ ]+ / [^ ]+ ro[, ]' /proc/mounts
+test ! -e /var/run/docker.sock
+cp /bin/true /tmp/guest-check
+/tmp/guest-check
+if test "$1" = data; then
+    test "$(psql -XAtwqc 'select 1')" = 1
+    test "$(redis-cli ping)" = PONG
+fi
+echo ready
+exec sleep 60
+"""
+
+
+def read(command):
+    return subprocess.run(command, check=True, timeout=8, text=True,
+                          stdout=subprocess.PIPE, env=ENV, **IO).stdout
+
+
+def slots(pid):
+    active = json.loads(read([*CLI, "vm-status"]))["active"]
+    return [row["slot"] for row in active if f"pid={pid}" in row["lease"].split()]
+
+
+def containers(slot):
+    return read([*DOCKER, "container", "ls", "--all", "--no-trunc", "--quiet",
+                 "--filter", "label=io.hatchra.run", "--filter",
+                 f"label=io.hatchra.slot={slot}"]).splitlines()
+
+
+def check(data):
+    rejected = subprocess.run([*CLI, "exec", "--require-vm", "--", "true"],
+                              capture_output=True, stdin=subprocess.DEVNULL, env=ENV, timeout=8)
+    if rejected.returncode != 2 or b"--require-vm" not in rejected.stderr:
+        raise RuntimeError("exec did not reject --require-vm")
+
+    command = [*CLI, "exec", "--timeout", "75"]
+    if data:
+        command.append("--data")
+    command += ["--", "sh", "-c", CHECK, "sh", "data" if data else "plain"]
+    env = dict(ENV, HATCHRA_TEST_SECRET=secrets.token_hex(), AWS_SECRET_ACCESS_KEY=secrets.token_hex())
+    with tempfile.TemporaryFile() as output:
+        child = subprocess.Popen(command, stdout=output, env=env, **IO)
+        try:
+            deadline = time.monotonic() + 45
+            while os.pread(output.fileno(), 6, 0) != b"ready\n":
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("offline guest checks did not reach readiness")
+                time.sleep(0.2)
+            owned = slots(child.pid)
+            if len(owned) != 1:
+                raise RuntimeError("expected one CLI lease")
+            slot = owned[0]
+            ids = containers(slot)
+            if len(ids) != 1:
+                raise RuntimeError("expected one labelled container for CLI slot")
+            cid = ids[0]
+            gc = json.loads(read([*CLI, "gc"]))
+            if gc["apply"] is not False or gc["removed"] != [] or cid not in gc["busy"]:
+                raise RuntimeError("gc did not report a read-only scan with busy slot")
+            if cid not in containers(slot):
+                raise RuntimeError("live container disappeared during gc")
+            child.kill()
+            if child.wait(timeout=4) != -signal.SIGKILL:
+                raise RuntimeError("CLI kill unverified")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=4)
+
+    deadline = time.monotonic() + 15
+    while slots(child.pid) or cid in containers(slot):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("CLI lease or container remained after SIGKILL")
+        time.sleep(0.2)
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", action="store_true", help="also check PostgreSQL and Redis")
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, interrupted)
+    report = dict(ok=False, data=args.data)
+    try:
+        check(args.data)
+        report["ok"] = True
+    except RuntimeError as exc:
+        report["error"] = str(exc)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, KeyboardInterrupt) as exc:
+        report["error"] = type(exc).__name__
+    print(json.dumps(report))
+    return int(not report["ok"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

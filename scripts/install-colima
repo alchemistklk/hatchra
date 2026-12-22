@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Build and verify the pinned Hatchra agent image in the private Colima engine."""
+import argparse
+import hashlib
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+import colima_profile as profile
+import colima_runtime as runtime
+
+BASES = {
+    "postgres:16": "sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+    "redis:7-alpine": "sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2",
+}
+TAG = "hatchra/agent:0.3.0"
+
+
+def run(*args, **kwargs):
+    subprocess.run(args, check=True, **kwargs)
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def fetch(path, url, expected):
+    try:
+        run("curl", "-q", "--proto", "=https", "--http1.1", "-fsSL", "--retry", "2",
+            "--retry-all-errors", "--connect-timeout", "15", "--max-time", "300", "-o", path, url)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f"Download failed for {path.name} (curl {exc.returncode})") from exc
+    if not path.is_file():
+        raise SystemExit(f"Download missing for {path.name}")
+    if digest(path) != expected:
+        raise SystemExit(f"SHA-256 mismatch for {path.name}")
+
+
+ARCHIVES = {
+    "go-sdk": (
+        "https://dl.google.com/go/go1.26.4.linux-arm64.tar.gz",
+        "ef758ae7c6cf9267c9c0ef080b8965f453d89ab2d25d9eb22de4405925238768",
+    ),
+    "python-runtime": (
+        # uv 0.11.26 cpython-3.13.14-linux-aarch64-gnu
+        "https://releases.astral.sh/github/python-build-standalone/releases/download/20260623/"
+        "cpython-3.13.14%2B20260623-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        "e931d7a393f54902503f8745ceb35420e7dd50a067e78e5f45c71404f7a15b30",
+    ),
+    "pnpm-dist": (
+        "https://registry.npmjs.org/pnpm/-/pnpm-10.26.0.tgz",
+        "f60974c68cfe0a13f951fba0199669588577f0e3f0c9b7d1a7ca47633bf72386",
+    ),
+}
+WRAPPERS = {
+    "go": 'export GOROOT=/tools/go-sdk GOTOOLCHAIN=local\nexec "$GOROOT/bin/go" "$@"\n',
+    "pnpm": 'exec /tools/node /tools/pnpm-dist/bin/pnpm.cjs "$@"\n',
+}
+LINKS = {"python3": "python-runtime/bin/python3.13", "python": "python3"}
+
+
+def stage(work):
+    for name, (url, checksum) in ARCHIVES.items():
+        archive = work / (name + ".tar.gz")
+        fetch(archive, url, checksum)
+        (work / name).mkdir()
+        run("tar", "-xf", archive, "-C", work / name, "--strip-components=1")
+    (work / "python-runtime/BUILD").write_text("20260623")
+    for name, body in WRAPPERS.items():
+        (work / name).write_text("#!/bin/sh\n" + body)
+        (work / name).chmod(0o700)
+    for name, target in LINKS.items():
+        (work / name).symlink_to(target)
+    for entry in ("go-sdk/bin/go", "python", "pnpm-dist/bin/pnpm.cjs"):
+        if not (work / entry).is_file():
+            raise SystemExit(f"Missing entry point: {entry}")
+
+
+def tools(work):
+    work.mkdir()
+    stage(work)
+    archive = work / "node-v24.18.0-linux-arm64.tar.xz"
+    fetch(archive, f"https://nodejs.org/dist/v24.18.0/{archive.name}",
+          "58c9520501f6ae2b52d5b210444e24b9d0c029a58c5011b797bc1fe7105886f6")
+    run("tar", "-xf", archive, "-C", work, "--strip-components=2",
+        "node-v24.18.0-linux-arm64/bin/node")
+    for name in ARCHIVES:
+        (work / (name + ".tar.gz")).unlink()
+    archive.unlink()
+    run("chmod", "-R", "a+rX", str(work))
+
+
+def build(folder):
+    docker = profile.docker()
+    env = profile.clean_env()
+    for name, digest in BASES.items():
+        pinned = name.split(":")[0] + "@" + digest
+        inspect = docker + ["image", "inspect", "--format", "{{.Id}}", pinned]
+        if subprocess.run(inspect, env=env, capture_output=True).returncode:
+            run(*docker, "pull", "--platform", "linux/arm64", pinned, env=env)
+        if subprocess.check_output(inspect, env=env, text=True).strip() != digest:
+            raise RuntimeError("base image digest mismatch")
+    source = Path(__file__).resolve().with_name("colima-image")
+    shutil.copy(source / "with-data", folder / "with-data")
+    recipe = (source / "Dockerfile").read_text()
+    for name, digest in BASES.items():
+        recipe = recipe.replace("FROM " + name + " AS", "FROM " + name.split(":")[0] + "@" + digest + " AS")
+    (folder / "Dockerfile").write_text(recipe)
+    run(*docker, "build", "--network=none", "--pull=false", "-t", TAG, str(folder), env=env)
+    image = subprocess.check_output(docker + ["image", "inspect", "--format", "{{.Id}}", TAG],
+                                    env=env, text=True).strip()
+    run(*docker, "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", image, "with-data",
+        "sh", "-ec", 'psql -XAtwqc "select 1"; redis-cli ping; node -v; python3 -V; go version; pnpm -v', env=env)
+    pin = runtime.ROOT / "image-id"
+    with tempfile.NamedTemporaryFile(mode="w", dir=pin.parent, delete=False) as output:
+        print(image, file=output)
+    os.replace(output.name, pin)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upgrade", action="store_true", help="replace a verified local agent image pin")
+    args = parser.parse_args()
+    os.umask(0o077)
+    runtime.ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with runtime.guard():
+        if (runtime.ROOT / "image-id").exists() and not args.upgrade:
+            raise SystemExit("Image already installed. Use --upgrade to rebuild.")
+        if (runtime.ROOT / "engine-id").exists():
+            profile.ensure()
+        else:
+            profile.init()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            tools(folder / "tools")
+            build(folder)
+
+
+if __name__ == "__main__":
+    main()
